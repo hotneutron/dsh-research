@@ -65,3 +65,7 @@ Before freezing a successor, retrieve applicable lessons and prior rejections, n
 After the result settles, compare it with the prospective branches and record which uncertainty and decision changed, which stayed open, useful partial findings, invalidated assumptions and actual marginal cost. Share the updated disposition with both parties. Capture, publication or approval does not prove that a lesson affected a later action.
 
 Check later proposals for actual reuse. Track useful reviewer catches, unsupported objections, missed flaws, repeated unchanged failures, avoidable collection and unresolved attribution. Record human and model interventions separately. A historical replay is reasoning and visibility evidence only; a claim of prospective scientific benefit needs new independently assessed outcomes.
+
+## Separate audit retention from active author context
+
+Keep the immutable `evidence_index` complete across all supported, negative, tentative, disputed and superseded records so reviewers and audits can inspect every historical observation. Do not force every author turn to preload that entire failure archive into its active working prompt. Use `ScientificHandoff.activeContext` with an explicit `ActiveContextPolicySchema` (`full`, `curated`, or `clean_slate`) to withhold negative or superseded lesson bodies from the active prompt when anchoring or context overflow is a risk, while preserving `audit_summary` counts, `withheld_lessons` references, and on-demand recovery through `discovery()` and `readContext()`.
