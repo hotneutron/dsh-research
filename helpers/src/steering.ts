@@ -73,6 +73,27 @@ export const ScientificPlanAssociationSchema = z.strictObject({
   decision: ByteRef, evidence_index: ByteRef, capability_envelope: ByteRef,
 })
 export type ScientificDecision = z.infer<typeof ScientificDecisionSchema>
+export const ActiveContextPolicySchema = z.strictObject({
+  kind: z.literal('active_context_policy.v1'),
+  mode: z.enum(['full', 'curated', 'clean_slate']),
+  include_statuses: z.array(ScientificLessonSchema.shape.status).optional(),
+  include_lesson_ids: z.array(Id).optional(),
+  exclude_superseded: z.boolean().default(true),
+  rationale: Id,
+}).superRefine((value, ctx) => {
+  if (value.include_statuses && new Set(value.include_statuses).size !== value.include_statuses.length)
+    ctx.addIssue({ code: 'custom', message: 'Duplicate status in active context policy' })
+  if (value.include_lesson_ids && new Set(value.include_lesson_ids).size !== value.include_lesson_ids.length)
+    ctx.addIssue({ code: 'custom', message: 'Duplicate lesson identity in active context policy' })
+  if ((value.mode === 'full' || value.mode === 'clean_slate')
+    && (value.include_statuses !== undefined || value.include_lesson_ids !== undefined))
+    ctx.addIssue({ code: 'custom', message: `Active context mode ${value.mode} does not accept lesson filters` })
+  if (value.mode === 'curated'
+    && (value.include_statuses === undefined || value.include_statuses.length === 0)
+    && (value.include_lesson_ids === undefined || value.include_lesson_ids.length === 0))
+    ctx.addIssue({ code: 'custom', message: 'Curated active context requires at least one status or lesson filter' })
+})
+export type ActiveContextPolicy = z.infer<typeof ActiveContextPolicySchema>
 export interface ScientificHandoffConfig {
   artifacts: ProjectArtifacts
   artifactPrefix: string
@@ -187,6 +208,96 @@ export class ScientificHandoff {
       throw new Error('Readable scientific context exceeds declared input bound; no silent truncation')
     await this.config.assertActiveAuthority()
     return context
+  }
+  /** Separate immutable audit history from active author working context to bound anchoring and overflow. */
+  async activeContext(policyValue: unknown) {
+    const policy = ActiveContextPolicySchema.parse(policyValue)
+    const loaded = await this.load()
+    if (policy.include_lesson_ids) {
+      const known = new Set(loaded.lessons.map(row => row.lesson.id))
+      for (const id of policy.include_lesson_ids) if (!known.has(id))
+        throw new Error('Unknown lesson identity in active context policy')
+    }
+    const pinnedIds = new Set(policy.include_lesson_ids ?? [])
+    const allowedStatuses = new Set(policy.include_statuses ?? [])
+    const active_lessons: typeof loaded.lessons = []
+    const withheld_lessons: Array<{
+      reference: ArtifactReference
+      id: string
+      status: z.infer<typeof ScientificLessonSchema.shape.status>
+      reason: string
+    }> = []
+    for (const entry of loaded.lessons) {
+      const { reference, lesson } = entry
+      if (policy.mode === 'full') {
+        active_lessons.push(entry)
+      } else if (policy.mode === 'clean_slate') {
+        withheld_lessons.push({
+          reference, id: lesson.id, status: lesson.status,
+          reason: 'Withheld by clean_slate active context policy to prevent anchoring; exact immutable record remains in evidence_index and readable via research_context',
+        })
+      } else {
+        const pinned = pinnedIds.has(lesson.id)
+        const statusIncluded = allowedStatuses.has(lesson.status) && !(policy.exclude_superseded && lesson.status === 'superseded')
+        if (pinned || statusIncluded) {
+          active_lessons.push(entry)
+        } else {
+          withheld_lessons.push({
+            reference, id: lesson.id, status: lesson.status,
+            reason: lesson.status === 'superseded' && policy.exclude_superseded
+              ? 'Excluded superseded lesson under active context policy; exact immutable record remains in evidence_index and readable via research_context'
+              : 'Excluded by curated active context policy; exact immutable record remains in evidence_index and readable via research_context',
+          })
+        }
+      }
+    }
+    const evidence: Array<{ reference: ArtifactReference; purpose: string; text: string }> = []
+    const omitted: Array<{ reference: ArtifactReference; reason: string }> = []
+    if (policy.mode === 'clean_slate') {
+      for (const row of loaded.index.evidence) omitted.push({
+        reference: row.reference,
+        reason: row.delivery === 'guarded_auditor_only'
+          ? 'Complete bulk input is reserved for the independently guarded auditor'
+          : 'Withheld by clean_slate active context policy; exact bytes remain readable via research_evidence',
+      })
+    } else {
+      for (const row of loaded.index.evidence) {
+        if (row.delivery === 'model_readable' && row.preload)
+          evidence.push({ reference: row.reference, purpose: row.purpose, text: await this.text(row.reference) })
+        else omitted.push({
+          reference: row.reference,
+          reason: row.delivery === 'guarded_auditor_only'
+            ? 'Complete bulk input is reserved for the independently guarded auditor'
+            : 'Not automatically preloaded; exact complete or bounded-page content remains available through the qualified read/preload route',
+        })
+      }
+    }
+    const counts_by_status = Object.fromEntries(ScientificLessonSchema.shape.status.options.map(status =>
+      [status, loaded.lessons.filter(entry => entry.lesson.status === status).length]))
+    const result = {
+      kind: 'active_scientific_context.v1' as const,
+      policy,
+      evidence_index: this.config.evidenceIndex,
+      capability_envelope: this.config.capabilityEnvelope,
+      original_request: await this.text(loaded.index.original_request),
+      methodology: await this.text(loaded.index.methodology),
+      envelope: loaded.envelope,
+      audit_summary: {
+        total_lessons: loaded.lessons.length,
+        active_lessons: active_lessons.length,
+        withheld_lessons: withheld_lessons.length,
+        counts_by_status,
+      },
+      active_lessons,
+      withheld_lessons,
+      evidence,
+      omitted,
+      execution_authority: false as const,
+    }
+    if (Buffer.byteLength(canonicalJson(result)) > this.config.maxContextBytes)
+      throw new Error('Active scientific context exceeds declared input bound; no silent truncation')
+    await this.config.assertActiveAuthority()
+    return result
   }
   /** Complete immutable inventory; individual lesson bodies always retain their exact source identity. */
   async discovery() {
